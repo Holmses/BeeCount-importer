@@ -167,7 +167,19 @@ def reconcile_all(
 
     tp_by_bank: Dict[str, List[int]] = defaultdict(list)
     tp_empty_pm_inv: List[int] = []
+    # 若第三方支付方式缺少卡号尾号（如微信理财通仅写「工商银行储蓄卡」），且该行仅追踪一张卡，自动归并到该卡
+    unique_bank_prefix: Dict[str, str] = {}
+    prefix_groups: Dict[str, List[str]] = defaultdict(list)
+    for b_acct in tracked_banks:
+        base_name = re.sub(r"\(\d{4}\)$", "", b_acct)
+        prefix_groups[base_name].append(b_acct)
+    for base_name, accts in prefix_groups.items():
+        if len(accts) == 1:
+            unique_bank_prefix[base_name] = accts[0]
+
     for idx, tp in enumerate(tp_all):
+        if tp.account not in tracked_banks and tp.account in unique_bank_prefix:
+            tp.account = unique_bank_prefix[tp.account]
         if tp.account in tracked_banks:
             tp_by_bank[tp.account].append(idx)
         elif tp.platform == "ALIPAY" and tp.tx_type == "投资理财" and tp.pay_method_raw == "":
