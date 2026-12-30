@@ -1,0 +1,37 @@
+{
+  "owner_name": "",
+  "card_last4_to_account": {
+    "1234": "工商银行储蓄卡(1234)",
+    "5678": "中国银行储蓄卡(5678)",
+    "9012": "宁波银行储蓄卡(9012)"
+  },
+  "external_credit_card_last4": [],
+  "external_credit_card_accounts": [],
+  "external_credit_keywords": [
+    "京东白条",
+    "网银在线-京东白条",
+    "网银在线-京东金融",
+    "京东金融",
+    "抖音月付",
+    "白条还款",
+    "信用卡还款"
+  ],
+  "securities_account_name": "证券账户",
+  "securities_keywords": [
+    "银证转账",
+    "证券股份有限公司"
+  ],
+  "reserve_fund_keywords": [
+    "备用金",
+    "归还备用金"
+  ],
+  "reimbursement_keywords": [
+    "报销款",
+    "报销"
+  ],
+  "custom_expense_rules": [
+    ["居住", "房租水电", ["某某公寓", "某某物业"]],
+    ["餐饮", "", ["公司食堂名称"]],
+    ["运动娱乐", "运动健身", ["常去球馆名称"]]
+  ]
+}

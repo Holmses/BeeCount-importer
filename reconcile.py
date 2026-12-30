@@ -1,0 +1,833 @@
+"""跨平台对账去重、退款冲正、余额宝收益按月折叠与银行余额闭环核验引擎。"""
+
+from __future__ import annotations
+
+import calendar
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Dict, List, Optional, Set, Tuple
+
+from classify import (
+    classify_bank_direct,
+    classify_expense_text,
+    classify_third_party_neutral,
+    load_manual_overrides,
+    match_manual_override,
+)
+from config import ACCT_REIMBURSE, ACCT_WX_WALLET, ACCT_YUEBAO, AuditConfig
+from parsers import ZERO, BankFileAudit, BankTx, ThirdPartyTx
+
+
+@dataclass
+class LedgerEntry:
+    """统一总账分录（支持完整溯源与审计校验）。"""
+
+    entry_id: str
+    dt: datetime
+    entry_type: str  # "支出" | "收入" | "转账" | "往来" | "退款冲抵"
+    category: str
+    sub_category: str
+    amount: Decimal
+    raw_amount: Decimal
+    refunded_amount: Decimal = ZERO
+    account: str = ""
+    from_account: str = ""
+    to_account: str = ""
+    source: str = ""
+    counterparty: str = ""
+    item: str = ""
+    remark: str = ""
+    tags: List[str] = field(default_factory=list)
+    order_id: str = ""
+    orig_order_id: str = ""
+    bank_tx_id: str = ""
+    tp_tx_id: str = ""
+    is_refund: bool = False
+    is_interest_daily: bool = False
+    is_unmatched_bank_payment: bool = False
+    audit_status: str = "ACTIVE"
+    bank_account_affected: str = ""
+    bank_cashflow: Decimal = ZERO
+    tp_status: str = ""
+
+    @property
+    def year(self) -> str:
+        return self.dt.strftime("%Y")
+
+    @property
+    def month(self) -> str:
+        return self.dt.strftime("%Y-%m")
+
+
+@dataclass
+class BankCoverageWindow:
+    bank_account: str
+    min_date: date
+    max_date: date
+    opening_balance: Decimal
+    closing_balance: Decimal
+    raw_total_in: Decimal
+    raw_total_out: Decimal
+    raw_net_change: Decimal
+    tx_count: int
+    matched_count: int = 0
+    unmatched_direct_count: int = 0
+    unmatched_payment_count: int = 0
+    unmatched_payment_sum: Decimal = ZERO
+    ledger_raw_cashflow_sum: Decimal = ZERO
+
+
+@dataclass
+class ReconcileResult:
+    all_entries: List[LedgerEntry]
+    clean_entries: List[LedgerEntry]
+    bank_audits: List[BankFileAudit]
+    bank_windows: Dict[str, BankCoverageWindow]
+    stats: Dict[str, object]
+
+
+def _tp_signed_impact_on_bank(tp: ThirdPartyTx) -> Optional[Decimal]:
+    if tp.is_refund:
+        return tp.amount
+    if tp.direction == "支出":
+        return -tp.amount
+    if tp.direction == "收入":
+        return tp.amount
+    if tp.platform == "WECHAT":
+        if tp.tx_type == "零钱提现":
+            return tp.amount - tp.fee_amount
+        if "理财通" in tp.tx_type or "零钱充值" in tp.tx_type:
+            return tp.amount if ("赎回" in tp.tx_type or "转出" in tp.tx_type) else -tp.amount
+    if tp.platform == "ALIPAY":
+        if "转出到银行卡" in tp.item or "提现" in tp.item or "卖出" in tp.item or "赎回" in tp.item:
+            return tp.amount
+        if "花呗" in tp.item or "买入" in tp.item or "转入" in tp.item or "申购" in tp.item:
+            return -tp.amount
+    return None
+
+
+def _bank_platform_hint(b: BankTx) -> str:
+    txt = f"{b.summary} {b.counterparty} {b.remark}"
+    if "支付宝" in txt or "蚂蚁" in txt or "余额宝" in txt:
+        return "ALIPAY"
+    if "财付通" in txt or "微信" in txt or "理财通" in txt:
+        return "WECHAT"
+    return ""
+
+
+def _build_bank_coverage_windows(bank_txs: List[BankTx]) -> Dict[str, BankCoverageWindow]:
+    by_acct: Dict[str, List[BankTx]] = defaultdict(list)
+    for b in bank_txs:
+        by_acct[b.bank_account].append(b)
+
+    windows: Dict[str, BankCoverageWindow] = {}
+    for acct, txs in by_acct.items():
+        txs.sort(key=lambda x: (x.dt, x.seq))
+        tot_in = sum((t.amount for t in txs if t.amount > ZERO), ZERO)
+        tot_out = sum((-t.amount for t in txs if t.amount < ZERO), ZERO)
+        open_bal = txs[0].balance - txs[0].amount
+        close_bal = txs[-1].balance
+        windows[acct] = BankCoverageWindow(
+            bank_account=acct,
+            min_date=txs[0].dt.date(),
+            max_date=txs[-1].dt.date(),
+            opening_balance=open_bal,
+            closing_balance=close_bal,
+            raw_total_in=tot_in,
+            raw_total_out=tot_out,
+            raw_net_change=tot_in - tot_out,
+            tx_count=len(txs),
+        )
+    return windows
+
+
+def reconcile_all(
+    bank_txs: List[BankTx],
+    bank_audits: List[BankFileAudit],
+    wechat_txs: List[ThirdPartyTx],
+    alipay_txs: List[ThirdPartyTx],
+    cfg: AuditConfig,
+) -> ReconcileResult:
+    """主对账编排函数。"""
+    overrides = load_manual_overrides(cfg.overrides_path)
+    windows = _build_bank_coverage_windows(bank_txs)
+    tracked_banks: Set[str] = set(windows.keys())
+
+    # 纠正支付宝中偶发错标为“支出”的余额宝单次/自动转入
+    for tp in alipay_txs:
+        if tp.direction == "支出" and (
+            tp.tx_type == "投资理财" or "余额宝-单次转入" in tp.item or "余额宝-自动转入" in tp.item
+        ):
+            tp.direction = "中性"
+
+    tp_all: List[ThirdPartyTx] = sorted(wechat_txs + alipay_txs, key=lambda x: x.dt)
+
+    tp_by_bank: Dict[str, List[int]] = defaultdict(list)
+    tp_empty_pm_inv: List[int] = []
+    for idx, tp in enumerate(tp_all):
+        if tp.account in tracked_banks:
+            tp_by_bank[tp.account].append(idx)
+        elif tp.platform == "ALIPAY" and tp.tx_type == "投资理财" and tp.pay_method_raw == "":
+            tp_empty_pm_inv.append(idx)
+
+    # =========================================================================
+    # 阶段 1：银行流水 <-> 微信/支付宝 快捷支付交叉匹配（去重 + 信息补全）
+    # =========================================================================
+    matched_bank_to_tp: Dict[str, Tuple[int, str]] = {}
+    matched_tp_to_bank: Dict[int, BankTx] = {}
+
+    def try_match_pass(
+        exact_amt_only: bool,
+        time_sec_limit: int,
+        day_limit_notime: int,
+        allow_refund_wide: bool = False,
+        allow_withdraw_fee: bool = False,
+        allow_empty_pm_inv: bool = False,
+    ) -> None:
+        for b in bank_txs:
+            if b.tx_id in matched_bank_to_tp or b.amount == ZERO:
+                continue
+            b_full = f"{b.summary} {b.counterparty} {b.counterparty_acct} {b.remark}"
+            if b.summary in (
+                "工资", "奖金", "利息", "结息", "利息收入", "银证转账",
+                "报销款", "ATM取款", "卡存", "开户", "开换卡费", "个人结汇",
+            ):
+                continue
+            cp_last4 = b.counterparty_acct[-4:] if len(b.counterparty_acct) >= 4 else ""
+            if (
+                cp_last4 in cfg.external_credit_card_last4
+                or b.counterparty_acct in cfg.external_credit_card_accounts
+                or any(k in b_full for k in cfg.reserve_fund_keywords)
+                or any(k in b_full for k in cfg.securities_keywords)
+                or any(k in b_full for k in cfg.external_credit_keywords)
+            ):
+                continue
+
+            acct = b.bank_account
+            candidates = list(tp_by_bank.get(acct, []))
+            if allow_empty_pm_inv and b.summary in ("理财", "金融付款", "消费") and b.amount < ZERO:
+                candidates.extend(tp_empty_pm_inv)
+
+            hint = _bank_platform_hint(b)
+            best_idx: Optional[int] = None
+            best_score: Tuple[int, float, float] = (999, 1e18, 1e18)
+            best_reason = ""
+
+            for tp_idx in candidates:
+                if tp_idx in matched_tp_to_bank:
+                    continue
+                tp = tp_all[tp_idx]
+                if hint and tp.platform != hint:
+                    continue
+
+                exp_impact = _tp_signed_impact_on_bank(tp)
+                if exp_impact is None or (b.amount > ZERO) != (exp_impact > ZERO):
+                    continue
+
+                abs_b = abs(b.amount)
+                abs_tp = tp.amount
+                amt_diff = abs(abs_b - abs_tp)
+                reason = ""
+
+                if exact_amt_only:
+                    if amt_diff <= Decimal("0.01"):
+                        reason = "EXACT"
+                    elif allow_withdraw_fee and tp.platform == "WECHAT" and tp.tx_type == "零钱提现" and b.amount > ZERO:
+                        fee_est = abs_tp - abs_b
+                        if ZERO <= fee_est <= max(Decimal("1.00"), (abs_tp * Decimal("0.002")).quantize(Decimal("0.01"))):
+                            reason = f"WX_WITHDRAW_FEE({fee_est})"
+                        else:
+                            continue
+                    else:
+                        continue
+                else:
+                    if tp.has_promo_discount and ZERO < (abs_tp - abs_b) <= max(Decimal("50.00"), abs_tp * Decimal("0.5")):
+                        reason = f"PROMO_DIFF({abs_tp - abs_b})"
+                    else:
+                        continue
+
+                if b.has_time:
+                    sec_diff = abs((tp.dt - b.dt).total_seconds())
+                    limit = time_sec_limit
+                    if allow_refund_wide and (tp.is_refund or b.summary in ("退款", "退货")):
+                        limit = max(limit, 86400 * 7)
+                    elif allow_refund_wide and (
+                        "转出到银行卡" in tp.item or "提现" in tp.item or "赎回" in tp.item or tp.tx_type == "零钱提现"
+                    ):
+                        limit = max(limit, 86400 * 2)
+                    if sec_diff > limit:
+                        continue
+                    time_metric = sec_diff
+                else:
+                    day_diff = abs((tp.dt.date() - b.dt.date()).days)
+                    dlim = day_limit_notime
+                    if allow_refund_wide and (tp.is_refund or "转出" in tp.item or "赎回" in tp.item):
+                        dlim = max(dlim, 3)
+                    if day_diff > dlim:
+                        continue
+                    time_metric = float(day_diff * 86400)
+
+                plat_pen = 0 if (not hint or tp.platform == hint) else 1
+                score = (plat_pen, float(amt_diff), time_metric)
+                if score < best_score:
+                    best_score = score
+                    best_idx = tp_idx
+                    best_reason = reason
+
+            if best_idx is not None:
+                matched_bank_to_tp[b.tx_id] = (best_idx, best_reason)
+                matched_tp_to_bank[best_idx] = b
+
+    try_match_pass(exact_amt_only=True, time_sec_limit=180, day_limit_notime=0, allow_withdraw_fee=True)
+    try_match_pass(exact_amt_only=True, time_sec_limit=1800, day_limit_notime=1, allow_withdraw_fee=True)
+    try_match_pass(exact_amt_only=False, time_sec_limit=600, day_limit_notime=1)
+    try_match_pass(exact_amt_only=True, time_sec_limit=21600, day_limit_notime=2, allow_refund_wide=True, allow_withdraw_fee=True)
+    try_match_pass(exact_amt_only=True, time_sec_limit=7200, day_limit_notime=1, allow_empty_pm_inv=True)
+
+    # =========================================================================
+    # 阶段 2：构建统一总账分录
+    # =========================================================================
+    entries: List[LedgerEntry] = []
+    entry_seq = 0
+
+    def next_id(prefix: str) -> str:
+        nonlocal entry_seq
+        entry_seq += 1
+        return f"{prefix}-{entry_seq:06d}"
+
+    for idx, tp in enumerate(tp_all):
+        matched_b = matched_tp_to_bank.get(idx)
+        src_label = f"{tp.platform}+{matched_b.bank_account[:4]}" if matched_b else tp.platform
+        effective_amt = abs(matched_b.amount) if matched_b else tp.amount
+        bank_acct_aff = matched_b.bank_account if matched_b else ""
+        bank_cf = matched_b.amount if matched_b else ZERO
+
+        extra_note_parts = []
+        tags = []
+        if tp.has_promo_discount:
+            tags.append("组合支付")
+        if matched_b and abs(matched_b.amount) != tp.amount:
+            diff = tp.amount - abs(matched_b.amount)
+            if tp.tx_type == "零钱提现" and diff > ZERO:
+                extra_note_parts.append(f"[提现原额¥{tp.amount}，到账¥{abs(matched_b.amount)}，手续费¥{diff}]")
+            else:
+                extra_note_parts.append(f"[订单¥{tp.amount}，银行实扣¥{abs(matched_b.amount)}，立减¥{diff}]")
+        if tp.remark:
+            extra_note_parts.append(tp.remark)
+
+        desc_text = f"{tp.counterparty} {tp.item} {tp.tx_type} {tp.remark}".strip()
+
+        if tp.is_refund:
+            tags.append("退款")
+            entries.append(
+                LedgerEntry(
+                    entry_id=next_id("REF"),
+                    dt=tp.dt,
+                    entry_type="退款冲抵",
+                    category="退款冲抵",
+                    sub_category="",
+                    amount=effective_amt,
+                    raw_amount=effective_amt,
+                    account=tp.account,
+                    source=src_label,
+                    counterparty=tp.counterparty,
+                    item=tp.item,
+                    remark=" ".join(extra_note_parts).strip(),
+                    tags=tags,
+                    order_id=tp.order_id,
+                    orig_order_id=tp.orig_order_id,
+                    bank_tx_id=matched_b.tx_id if matched_b else "",
+                    tp_tx_id=tp.tx_id,
+                    is_refund=True,
+                    bank_account_affected=bank_acct_aff,
+                    bank_cashflow=bank_cf,
+                    tp_status=tp.status,
+                )
+            )
+            continue
+
+        if tp.direction == "中性":
+            res = classify_third_party_neutral(
+                tp.platform, tp.account, tp.tx_type, tp.counterparty, tp.item, tp.status, tp.pay_method_raw
+            )
+            if not res:
+                continue
+            etype, cat, sub, from_a, to_a, ntags = res
+            tags = list(dict.fromkeys(tags + ntags))
+            is_daily_int = tp.platform == "ALIPAY" and "收益发放" in tp.item
+
+            if matched_b and etype == "转账":
+                if matched_b.amount < ZERO and (not from_a or from_a == ACCT_YUEBAO) and tp.pay_method_raw == "":
+                    from_a = matched_b.bank_account
+                elif matched_b.amount > ZERO and (not to_a or to_a == "银行卡"):
+                    to_a = matched_b.bank_account
+
+            entries.append(
+                LedgerEntry(
+                    entry_id=next_id("INT" if is_daily_int else "TRF"),
+                    dt=tp.dt,
+                    entry_type=etype,
+                    category=cat,
+                    sub_category=sub,
+                    amount=effective_amt,
+                    raw_amount=effective_amt,
+                    account=tp.account if etype == "收入" else "",
+                    from_account=from_a if etype == "转账" else "",
+                    to_account=to_a if etype == "转账" else "",
+                    source=src_label,
+                    counterparty=tp.counterparty,
+                    item=tp.item,
+                    remark=" ".join(extra_note_parts).strip(),
+                    tags=tags,
+                    order_id=tp.order_id,
+                    bank_tx_id=matched_b.tx_id if matched_b else "",
+                    tp_tx_id=tp.tx_id,
+                    is_interest_daily=is_daily_int,
+                    bank_account_affected=bank_acct_aff,
+                    bank_cashflow=bank_cf,
+                    tp_status=tp.status,
+                )
+            )
+
+            fee = tp.fee_amount
+            if matched_b and tp.tx_type == "零钱提现" and (tp.amount - abs(matched_b.amount)) > ZERO:
+                fee = tp.amount - abs(matched_b.amount)
+            if tp.tx_type == "零钱提现" and fee > ZERO:
+                entries.append(
+                    LedgerEntry(
+                        entry_id=next_id("FEE"),
+                        dt=tp.dt,
+                        entry_type="支出",
+                        category="生活缴费",
+                        sub_category="提现手续费",
+                        amount=fee,
+                        raw_amount=fee,
+                        account=ACCT_WX_WALLET,
+                        source=tp.platform,
+                        counterparty="微信零钱提现手续费",
+                        item=f"提现至{tp.account}手续费",
+                        remark="",
+                        tags=["手续费"],
+                        order_id=f"{tp.order_id}#FEE" if tp.order_id else "",
+                        tp_tx_id=tp.tx_id,
+                    )
+                )
+            continue
+
+        if tp.direction == "支出":
+            if any(k in desc_text for k in cfg.reserve_fund_keywords):
+                entries.append(
+                    LedgerEntry(
+                        entry_id=next_id("RMB"),
+                        dt=tp.dt,
+                        entry_type="往来",
+                        category="备用金往来",
+                        sub_category="",
+                        amount=effective_amt,
+                        raw_amount=effective_amt,
+                        from_account=tp.account,
+                        to_account=ACCT_REIMBURSE,
+                        source=src_label,
+                        counterparty=tp.counterparty,
+                        item=tp.item,
+                        remark=" ".join(extra_note_parts).strip(),
+                        tags=list(dict.fromkeys(tags + ["备用金往来"])),
+                        order_id=tp.order_id,
+                        bank_tx_id=matched_b.tx_id if matched_b else "",
+                        tp_tx_id=tp.tx_id,
+                        bank_account_affected=bank_acct_aff,
+                        bank_cashflow=bank_cf,
+                        tp_status=tp.status,
+                    )
+                )
+                continue
+
+            cat, sub = classify_expense_text(
+                desc_text,
+                cfg,
+                alipay_cat=tp.tx_type if tp.platform == "ALIPAY" else "",
+                wechat_type=tp.tx_type if tp.platform == "WECHAT" else "",
+            )
+            if "红包" in tp.tx_type:
+                tags.append("红包")
+            entries.append(
+                LedgerEntry(
+                    entry_id=next_id("EXP"),
+                    dt=tp.dt,
+                    entry_type="支出",
+                    category=cat,
+                    sub_category=sub,
+                    amount=effective_amt,
+                    raw_amount=effective_amt,
+                    account=tp.account,
+                    source=src_label,
+                    counterparty=tp.counterparty,
+                    item=tp.item,
+                    remark=" ".join(extra_note_parts).strip(),
+                    tags=list(dict.fromkeys(tags)),
+                    order_id=tp.order_id,
+                    bank_tx_id=matched_b.tx_id if matched_b else "",
+                    tp_tx_id=tp.tx_id,
+                    bank_account_affected=bank_acct_aff,
+                    bank_cashflow=bank_cf,
+                    tp_status=tp.status,
+                )
+            )
+            continue
+
+        if tp.direction == "收入":
+            if any(k in desc_text for k in cfg.reserve_fund_keywords) or any(k in desc_text for k in cfg.reimbursement_keywords):
+                is_res = any(k in desc_text for k in cfg.reserve_fund_keywords)
+                cat_w = "备用金往来" if is_res else "公司报销"
+                entries.append(
+                    LedgerEntry(
+                        entry_id=next_id("RMB"),
+                        dt=tp.dt,
+                        entry_type="往来",
+                        category=cat_w,
+                        sub_category="",
+                        amount=effective_amt,
+                        raw_amount=effective_amt,
+                        from_account=ACCT_REIMBURSE,
+                        to_account=tp.account,
+                        source=src_label,
+                        counterparty=tp.counterparty,
+                        item=tp.item,
+                        remark=" ".join(extra_note_parts).strip(),
+                        tags=list(dict.fromkeys(tags + [cat_w])),
+                        order_id=tp.order_id,
+                        bank_tx_id=matched_b.tx_id if matched_b else "",
+                        tp_tx_id=tp.tx_id,
+                        bank_account_affected=bank_acct_aff,
+                        bank_cashflow=bank_cf,
+                        tp_status=tp.status,
+                    )
+                )
+                continue
+
+            if "红包" in tp.tx_type or "红包" in tp.item:
+                cat, sub = "红包转账", "红包"
+                tags.append("红包")
+            elif "转账" in tp.tx_type or "群收款" in tp.tx_type or "二维码收款" in tp.tx_type or "转账" in tp.item:
+                cat, sub = "红包转账", "个人转账"
+            else:
+                cat, sub = "其他收入", tp.tx_type
+            entries.append(
+                LedgerEntry(
+                    entry_id=next_id("INC"),
+                    dt=tp.dt,
+                    entry_type="收入",
+                    category=cat,
+                    sub_category=sub,
+                    amount=effective_amt,
+                    raw_amount=effective_amt,
+                    account=tp.account,
+                    source=src_label,
+                    counterparty=tp.counterparty,
+                    item=tp.item,
+                    remark=" ".join(extra_note_parts).strip(),
+                    tags=list(dict.fromkeys(tags)),
+                    order_id=tp.order_id,
+                    bank_tx_id=matched_b.tx_id if matched_b else "",
+                    tp_tx_id=tp.tx_id,
+                    bank_account_affected=bank_acct_aff,
+                    bank_cashflow=bank_cf,
+                    tp_status=tp.status,
+                )
+            )
+
+    for b in bank_txs:
+        if b.tx_id in matched_bank_to_tp:
+            windows[b.bank_account].matched_count += 1
+            continue
+        if b.amount == ZERO:
+            entries.append(
+                LedgerEntry(
+                    entry_id=next_id("OPEN"),
+                    dt=b.dt,
+                    entry_type="转账",
+                    category="开户",
+                    sub_category="",
+                    amount=ZERO,
+                    raw_amount=ZERO,
+                    account=b.bank_account,
+                    source=b.bank_account[:4],
+                    counterparty=b.counterparty,
+                    item=b.summary,
+                    remark=b.remark,
+                    bank_tx_id=b.tx_id,
+                    audit_status="ZERO_OPEN",
+                    bank_account_affected=b.bank_account,
+                    bank_cashflow=ZERO,
+                )
+            )
+            continue
+
+        etype, cat, sub, from_a, to_a, btags = classify_bank_direct(
+            bank_account=b.bank_account,
+            amount_positive=(b.amount > ZERO),
+            summary=b.summary,
+            channel=b.channel,
+            counterparty=b.counterparty,
+            counterparty_acct=b.counterparty_acct,
+            remark=b.remark,
+            cfg=cfg,
+        )
+        is_bank_refund = b.amount > ZERO and b.summary in ("退款", "退货")
+        is_unmatched_pay = "未匹配快捷支付" in btags
+
+        if is_unmatched_pay:
+            windows[b.bank_account].unmatched_payment_count += 1
+            windows[b.bank_account].unmatched_payment_sum += abs(b.amount)
+        else:
+            windows[b.bank_account].unmatched_direct_count += 1
+
+        src_code = "ICBC" if "工商" in b.bank_account else ("BOC" if "中国银行" in b.bank_account else "NINGBO")
+        item_desc = b.summary
+        if b.counterparty and b.counterparty not in item_desc:
+            item_desc = f"{b.summary}-{b.counterparty}"
+
+        entries.append(
+            LedgerEntry(
+                entry_id=next_id("BNK"),
+                dt=b.dt,
+                entry_type="退款冲抵" if is_bank_refund else etype,
+                category="退款冲抵" if is_bank_refund else cat,
+                sub_category=sub,
+                amount=abs(b.amount),
+                raw_amount=abs(b.amount),
+                account=b.bank_account if etype in ("支出", "收入") or is_bank_refund else "",
+                from_account=from_a if etype in ("转账", "往来") else "",
+                to_account=to_a if etype in ("转账", "往来") else "",
+                source=src_code,
+                counterparty=b.counterparty or b.channel,
+                item=item_desc,
+                remark=b.remark or f"渠道:{b.channel}",
+                tags=btags,
+                bank_tx_id=b.tx_id,
+                is_refund=is_bank_refund,
+                is_unmatched_bank_payment=is_unmatched_pay,
+                bank_account_affected=b.bank_account,
+                bank_cashflow=b.amount,
+            )
+        )
+
+    # =========================================================================
+    # 阶段 3：手工覆写
+    # =========================================================================
+    override_applied = 0
+    for e in entries:
+        if e.audit_status != "ACTIVE":
+            continue
+        full_txt = f"{e.counterparty} {e.item} {e.remark}"
+        ov = match_manual_override(overrides, e.entry_id, e.order_id, full_txt)
+        if ov:
+            if ov.get("entry_type"):
+                e.entry_type = ov["entry_type"]
+            if ov.get("category"):
+                e.category = ov["category"]
+            if ov.get("sub_category"):
+                e.sub_category = ov["sub_category"]
+            if ov.get("remark_append"):
+                e.remark = f"{e.remark} {ov['remark_append']}".strip()
+            e.tags = list(dict.fromkeys(e.tags + ["手工覆写"]))
+            override_applied += 1
+
+    # =========================================================================
+    # 阶段 4：退款自动冲正
+    # =========================================================================
+    refund_stats = {
+        "total_refund_rows": 0,
+        "total_refund_amount": ZERO,
+        "full_offset_pairs": 0,
+        "partial_offset_refunds": 0,
+        "unmatched_refunds": 0,
+        "unmatched_refund_amount": ZERO,
+    }
+
+    exp_by_order: Dict[str, List[LedgerEntry]] = defaultdict(list)
+    active_expenses: List[LedgerEntry] = []
+    refund_entries: List[LedgerEntry] = []
+
+    for e in entries:
+        if e.audit_status != "ACTIVE":
+            continue
+        if e.is_refund:
+            refund_entries.append(e)
+        elif e.entry_type == "支出":
+            active_expenses.append(e)
+            if e.order_id:
+                exp_by_order[e.order_id].append(e)
+
+    refund_stats["total_refund_rows"] = len(refund_entries)
+    refund_stats["total_refund_amount"] = sum((r.amount for r in refund_entries), ZERO)
+
+    def apply_refund_to_expense(orig: LedgerEntry, ref: LedgerEntry) -> None:
+        orig.refunded_amount += ref.amount
+        if abs(orig.raw_amount - orig.refunded_amount) <= Decimal("0.01"):
+            orig.amount = ZERO
+            orig.audit_status = "OFFSET_FULL"
+            ref.audit_status = "OFFSET_FULL"
+            orig.remark = f"{orig.remark} [已全额退款冲抵 ¥{orig.refunded_amount}]".strip()
+            ref.remark = f"{ref.remark} [冲抵原记录 {orig.entry_id}]".strip()
+            refund_stats["full_offset_pairs"] += 1
+        else:
+            orig.amount = (orig.raw_amount - orig.refunded_amount).quantize(Decimal("0.01"))
+            ref.audit_status = "OFFSET_PARTIAL_REFUND"
+            orig.tags = list(dict.fromkeys(orig.tags + ["部分退款已冲减"]))
+            orig.remark = re.sub(r"\s*\[原¥[\d.]+，已退¥[\d.]+，净¥[\d.]+\]", "", orig.remark)
+            orig.remark = f"{orig.remark} [原¥{orig.raw_amount}，已退¥{orig.refunded_amount}，净¥{orig.amount}]".strip()
+            ref.remark = f"{ref.remark} [冲减原记录 {orig.entry_id}]".strip()
+            refund_stats["partial_offset_refunds"] += 1
+
+    # 4A. 支付宝精确原单号冲正
+    for ref in refund_entries:
+        if ref.audit_status != "ACTIVE":
+            continue
+        if ref.orig_order_id and ref.orig_order_id in exp_by_order:
+            candidates = [
+                e
+                for e in exp_by_order[ref.orig_order_id]
+                if e.audit_status == "ACTIVE" and (e.raw_amount - e.refunded_amount) + Decimal("0.01") >= ref.amount
+            ]
+            if candidates:
+                apply_refund_to_expense(candidates[0], ref)
+
+    # 4B. 微信退款智能配对（支持商户退款与“转账-退款”对方为 "/"）
+    for ref in refund_entries:
+        if ref.audit_status != "ACTIVE" or not ref.source.startswith("WECHAT"):
+            continue
+        best_orig: Optional[LedgerEntry] = None
+        best_rank = (999, 1e18)
+        cp_r = ref.counterparty.replace("平台商户", "").strip()
+        is_transfer_ref = cp_r in ("", "/") or "转账" in ref.item or "退还" in ref.tp_status
+
+        for orig in active_expenses:
+            if orig.audit_status != "ACTIVE" or not orig.source.startswith("WECHAT"):
+                continue
+            remaining = orig.raw_amount - orig.refunded_amount
+            if remaining + Decimal("0.01") < ref.amount:
+                continue
+            dt_diff = (ref.dt - orig.dt).total_seconds()
+            if dt_diff < -300 or dt_diff > 86400 * 90:
+                continue
+
+            has_ref_status = "退款" in orig.tp_status or "退还" in orig.tp_status
+            exact_full = abs(remaining - ref.amount) <= Decimal("0.01")
+            cp_o = orig.counterparty.replace("平台商户", "").strip()
+            same_cp = bool(cp_r and cp_r != "/" and cp_o and (cp_r == cp_o or cp_r in cp_o or cp_o in cp_r))
+
+            if same_cp:
+                rank = (
+                    0 if (has_ref_status and exact_full) else (1 if has_ref_status else (2 if exact_full else 3)),
+                    abs(dt_diff),
+                )
+            elif is_transfer_ref and has_ref_status and exact_full and dt_diff <= 86400 * 7:
+                rank = (1, abs(dt_diff))
+            else:
+                continue
+
+            if rank < best_rank:
+                best_rank = rank
+                best_orig = orig
+        if best_orig is not None:
+            apply_refund_to_expense(best_orig, ref)
+
+    # 4C. 银行直退配对同卡同金额未匹配支出
+    for ref in refund_entries:
+        if ref.audit_status != "ACTIVE" or ref.source not in ("ICBC", "BOC", "NINGBO"):
+            continue
+        best_orig = None
+        best_diff = 1e18
+        for orig in active_expenses:
+            if orig.audit_status != "ACTIVE" or orig.source != ref.source:
+                continue
+            if orig.bank_account_affected != ref.bank_account_affected:
+                continue
+            remaining = orig.raw_amount - orig.refunded_amount
+            if abs(remaining - ref.amount) > Decimal("0.01"):
+                continue
+            dt_diff = (ref.dt - orig.dt).total_seconds()
+            if -300 <= dt_diff <= 86400 * 90 and dt_diff < best_diff:
+                best_diff = dt_diff
+                best_orig = orig
+        if best_orig is not None:
+            apply_refund_to_expense(best_orig, ref)
+
+    for ref in refund_entries:
+        if ref.audit_status == "ACTIVE":
+            ref.tags = list(dict.fromkeys(ref.tags + ["未匹配原单退款"]))
+            refund_stats["unmatched_refunds"] += 1
+            refund_stats["unmatched_refund_amount"] += ref.amount
+
+    # =========================================================================
+    # 阶段 5：余额宝 0.01 元日收益按月折叠为 1 条
+    # =========================================================================
+    interest_by_month: Dict[str, List[LedgerEntry]] = defaultdict(list)
+    for e in entries:
+        if e.audit_status == "ACTIVE" and e.is_interest_daily:
+            interest_by_month[e.month].append(e)
+
+    folded_interest_entries: List[LedgerEntry] = []
+    folded_raw_count = 0
+    for ym, items in sorted(interest_by_month.items()):
+        total_int = sum((x.amount for x in items), ZERO)
+        for x in items:
+            x.audit_status = "FOLDED_INTEREST"
+        folded_raw_count += len(items)
+        y_i, m_i = map(int, ym.split("-"))
+        last_day = calendar.monthrange(y_i, m_i)[1]
+        folded_interest_entries.append(
+            LedgerEntry(
+                entry_id=next_id("INTM"),
+                dt=datetime(y_i, m_i, last_day, 23, 59, 0),
+                entry_type="收入",
+                category="利息收益",
+                sub_category="余额宝收益",
+                amount=total_int,
+                raw_amount=total_int,
+                account=ACCT_YUEBAO,
+                source="ALIPAY",
+                counterparty="余额宝",
+                item=f"余额宝月度收益汇总（{ym}，共{len(items)}笔）",
+                remark="已自动按月汇总每日收益",
+                tags=["余额宝月度汇总"],
+                audit_status="ACTIVE",
+            )
+        )
+
+    all_entries = entries + folded_interest_entries
+    all_entries.sort(key=lambda x: (x.dt, x.entry_id))
+    clean_entries = [e for e in all_entries if e.audit_status == "ACTIVE" and e.amount > ZERO]
+
+    # =========================================================================
+    # 阶段 6：银行卡余额闭环数学验算
+    # =========================================================================
+    for acct, win in windows.items():
+        win.ledger_raw_cashflow_sum = sum(
+            (e.bank_cashflow for e in entries if e.bank_account_affected == acct and e.bank_tx_id),
+            ZERO,
+        )
+
+    stats = {
+        "bank_tx_total": len(bank_txs),
+        "bank_matched_to_tp": len(matched_bank_to_tp),
+        "wechat_tx_total": len(wechat_txs),
+        "alipay_tx_total": len(alipay_txs),
+        "override_applied": override_applied,
+        "folded_interest_raw_rows": folded_raw_count,
+        "folded_interest_monthly_rows": len(folded_interest_entries),
+        "clean_entry_count": len(clean_entries),
+        "refund_stats": refund_stats,
+    }
+
+    return ReconcileResult(
+        all_entries=all_entries,
+        clean_entries=clean_entries,
+        bank_audits=bank_audits,
+        bank_windows=windows,
+        stats=stats,
+    )

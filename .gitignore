@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Personal config & manual overrides (keep private!)
+config.local.json
+manual_overrides.csv
+
+# Personal financial statements & generated outputs (NEVER commit!)
+data/
+output/
+*.pdf
+*.xlsx
+*.xls
+*.csv
+!manual_overrides.example.csv
+
+# Default Chinese statement folders
+微信/
+支付宝/
+中国工商银行/
+中国银行/
+宁波银行/

@@ -1,0 +1,9 @@
+match_type,match_value,entry_type,category,sub_category,remark_append
+# 复制本文件为 manual_overrides.csv 即可启用（已加入 .gitignore，不会上传到 GitHub）
+# match_type 支持：
+#   - entry_id : 精确匹配总账分录 ID（例如 BNK-001024）
+#   - order_id : 匹配微信/支付宝订单号子串
+#   - keyword  : 匹配交易对方 / 商品说明 / 备注关键词（不区分大小写）
+# 示例：
+# entry_id,BNK-001024,支出,居住,房租,房租转账
+# keyword,某某科技,往来,备用金往来,,公司项目往来
