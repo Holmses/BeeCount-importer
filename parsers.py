@@ -143,10 +143,11 @@ class BankFileAudit:
     notes: List[str] = field(default_factory=list)
 
 
-def run_pdftotext(pdf_path: Path) -> str:
+def run_pdftotext(pdf_path: Path, bbox: bool = False) -> str:
+    flag = "-bbox-layout" if bbox else "-layout"
     try:
         res = subprocess.run(
-            ["pdftotext", "-layout", str(pdf_path), "-"],
+            ["pdftotext", flag, str(pdf_path), "-"],
             capture_output=True,
             text=True,
             check=True,
@@ -161,7 +162,7 @@ def run_pdftotext(pdf_path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. 中国工商银行 PDF 解析
+# 1. 中国工商银行 PDF 解析（基于 -bbox-layout 坐标解析，自动滤除斜向大字水印）
 # ---------------------------------------------------------------------------
 def parse_icbc_pdfs(folder: Path, cfg: AuditConfig) -> Tuple[List[BankTx], List[BankFileAudit]]:
     all_txs: List[BankTx] = []
@@ -171,126 +172,129 @@ def parse_icbc_pdfs(folder: Path, cfg: AuditConfig) -> Tuple[List[BankTx], List[
 
     seen_keys = set()
     seq_counter = 0
+    ns = {"x": "http://www.w3.org/1999/xhtml"}
+    icbc_col_names = {
+        "交易日期", "账号", "储种", "序号", "币种", "钞汇", "摘要", "地区",
+        "收入/支出金额", "余额", "对方户名", "对方账号", "渠道",
+    }
 
     for pf in sorted(folder.glob("*.pdf")):
-        txt = run_pdftotext(pf)
-        m_period = re.search(r"起止日期：(\d{4}-\d{2}-\d{2})\s*[—\-至]\s*(\d{4}-\d{2}-\d{2})", txt)
-        period_str = f"{m_period.group(1)} ~ {m_period.group(2)}" if m_period else "未知"
-        m_card = re.search(r"卡号\s*(\d+)", txt)
-        raw_acct_hint = f"工商银行储蓄卡({m_card.group(1)[-4:]})" if m_card else "工商银行储蓄卡"
-        acct = normalize_account_name(raw_acct_hint, cfg)
+        xml_s = run_pdftotext(pf, bbox=True)
+        root = ET.fromstring(xml_s)
 
-        page_cnts = [int(x) for x in re.findall(r"本页交易笔数：(\d+)", txt)]
-        expected_rows = sum(page_cnts) if page_cnts else None
-
-        lines = txt.splitlines()
+        card_no = ""
+        period_str = "未知"
+        expected_rows = 0
         file_txs: List[BankTx] = []
-        i = 0
-        while i < len(lines):
-            ln = lines[i]
-            m_date = re.match(r"^\s*(\d{4}-\d{2}-\d{2})(.*)$", ln)
-            if not m_date:
-                i += 1
-                continue
 
-            date_str = m_date.group(1)
-            if "起止日期" in ln or "下单时间" in ln:
-                i += 1
-                continue
-
-            block_lines = [m_date.group(2)]
-            time_str = "00:00:00"
-            j = i + 1
-            while j < len(lines) and j <= i + 3:
-                nxt = lines[j]
-                if not nxt.strip():
-                    j += 1
+        for page in root.findall(".//x:page", ns):
+            # 过滤斜向水印：工行电子明细表格正文高度约 7pt、页眉标题 <=16pt，斜向水印字框高度 >=19pt
+            words: List[Tuple[float, float, float, float, float, float, str]] = []
+            for w in page.findall(".//x:word", ns):
+                txt = (w.text or "").strip()
+                if not txt:
                     continue
-                if (
-                    re.match(r"^\s*\d{4}-\d{2}-\d{2}\b", nxt)
-                    or "本页支出" in nxt
-                    or "本页交易笔数" in nxt
-                    or "中国工商银行" in nxt
-                ):
-                    break
-                m_t = re.match(r"^\s*(\d{2}:\d{2}:\d{2})(.*)$", nxt)
-                if m_t:
-                    time_str = m_t.group(1)
-                    block_lines.append(m_t.group(2))
-                    j += 1
-                    combined_now = " ".join(block_lines)
-                    if re.search(r"[+-][\d,]+\.\d{2}\s+[\d,]+\.\d{2}", combined_now):
-                        break
-                else:
-                    block_lines.append(nxt)
-                    j += 1
-                    combined_now = " ".join(block_lines)
-                    if re.search(r"[+-][\d,]+\.\d{2}\s+[\d,]+\.\d{2}", combined_now):
-                        if j < len(lines) and re.match(r"^\s*\d{2}:\d{2}:\d{2}\b", lines[j]):
-                            continue
-                        break
+                x0 = float(w.attrib["xMin"])
+                y0 = float(w.attrib["yMin"])
+                x1 = float(w.attrib["xMax"])
+                y1 = float(w.attrib["yMax"])
+                if (y1 - y0) > 17.0:
+                    continue
+                words.append((x0, y0, x1, y1, (x0 + x1) / 2.0, (y0 + y1) / 2.0, txt))
 
-            combined = " ".join(x.strip() for x in block_lines if x.strip())
-            m_amt = re.search(r"([+-][\d,]+\.\d{2})\s+([\d,]+\.\d{2})(.*)$", combined)
-            if not m_amt:
-                i = max(i + 1, j)
+            page_text_all = " ".join(w[6] for w in words)
+            if not card_no:
+                mc = re.search(r"卡号\s*(\d{16,19})", page_text_all)
+                if mc:
+                    card_no = mc.group(1)
+            if period_str == "未知":
+                mp = re.search(r"起止日期：(\d{4}-\d{2}-\d{2})\s*[—\-至]\s*(\d{4}-\d{2}-\d{2})", page_text_all)
+                if mp:
+                    period_str = f"{mp.group(1)} ~ {mp.group(2)}"
+            for m_cnt in re.findall(r"本页交易笔数：(\d+)", page_text_all):
+                expected_rows += int(m_cnt)
+
+            hdr_words = [w for w in words if w[6] in icbc_col_names and w[1] < 120.0]
+            if not hdr_words:
+                continue
+            hdr_y = sum(w[5] for w in hdr_words) / len(hdr_words)
+            cols = sorted([(w[4], w[6]) for w in hdr_words if abs(w[5] - hdr_y) < 12.0], key=lambda c: c[0])
+            date_col_x = next((c[0] for c in cols if c[1] == "交易日期"), cols[0][0] - 60.0)
+
+            footer_ys = [w[1] for w in words if "本页支出" in w[6] or "本页交易笔数" in w[6] or "下单时间" in w[6]]
+            table_bottom = min(footer_ys) - 2.0 if footer_ys else 600.0
+            table_words = [w for w in words if hdr_y + 5.0 < w[5] < table_bottom]
+
+            row_anchors = sorted(
+                [w for w in table_words if re.fullmatch(r"\d{4}-\d{2}-\d{2}", w[6]) and abs(w[4] - date_col_x) < 40.0],
+                key=lambda w: w[5],
+            )
+            if not row_anchors:
                 continue
 
-            amt = to_decimal(m_amt.group(1))
-            bal = to_decimal(m_amt.group(2))
-            after_bal = m_amt.group(3).strip()
+            row_centers = [a[5] + 3.5 for a in row_anchors]
+            for idx_r, anchor in enumerate(row_anchors):
+                rc = row_centers[idx_r]
+                y_lo = (row_centers[idx_r - 1] + rc) / 2.0 if idx_r > 0 else (hdr_y + 4.0)
+                y_hi = (rc + row_centers[idx_r + 1]) / 2.0 if idx_r + 1 < len(row_anchors) else table_bottom
+                rwords = [w for w in table_words if y_lo <= w[5] < y_hi]
 
-            channel = ""
-            counterparty = ""
-            remark = ""
-            if after_bal:
-                after_parts = re.split(r"\s{2,}", after_bal)
-                channel = after_parts[0].split()[0] if after_parts[0] else ""
-                if len(after_parts) > 1:
-                    counterparty = after_parts[1].strip()
-                if len(after_parts) > 2:
-                    remark = " ".join(after_parts[2:]).strip()
-            first_tail = m_date.group(2).strip()
-            if (not channel or channel == "方式") and first_tail and not re.search(r"\d{10,}", first_tail):
-                channel = first_tail.split()[-1]
+                col_map: Dict[str, List[Tuple[float, float, float, float, float, float, str]]] = {name: [] for _, name in cols}
+                for w in rwords:
+                    best_col = min(cols, key=lambda c: abs(w[4] - c[0]))[1]
+                    col_map[best_col].append(w)
 
-            before_amt = combined[: m_amt.start()].strip()
-            tokens = before_amt.split()
-            summary = "未知"
-            for idx_tok, tok in enumerate(tokens):
-                if tok in ("人民币", "美元", "港币", "欧元", "日元"):
-                    nxt_idx = idx_tok + 1
-                    if nxt_idx < len(tokens) and tokens[nxt_idx] in ("钞", "汇"):
-                        nxt_idx += 1
-                    sum_parts = []
-                    while nxt_idx < len(tokens) and not re.fullmatch(r"\d{4}", tokens[nxt_idx]):
-                        if tokens[nxt_idx] not in ("钞", "汇", "中间业务后台"):
-                            sum_parts.append(tokens[nxt_idx])
-                        nxt_idx += 1
-                    if sum_parts:
-                        summary = "".join(sum_parts)
-                    break
+                date_s = anchor[6]
+                time_words = [w[6] for w in sorted(rwords, key=lambda x: x[0]) if re.fullmatch(r"\d{2}:\d{2}:\d{2}", w[6])]
+                time_s = time_words[0] if time_words else "00:00:00"
 
-            dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M:%S")
-            seq_counter += 1
-            file_txs.append(
-                BankTx(
-                    tx_id=f"ICBC-{dt.strftime('%Y%m%d%H%M%S')}-{seq_counter:05d}",
-                    bank_account=acct,
-                    dt=dt,
-                    has_time=(time_str != "00:00:00"),
-                    amount=amt,
-                    balance=bal,
-                    summary=summary,
-                    channel=channel,
-                    counterparty=counterparty,
-                    remark=remark,
-                    source_file=pf.name,
-                    seq=seq_counter,
+                amt_s: Optional[str] = None
+                bal_s: Optional[str] = None
+                for w in sorted(rwords, key=lambda x: x[0]):
+                    if amt_s is None and re.fullmatch(r"[+-][\d,]+\.\d{2}", w[6]):
+                        amt_s = w[6]
+                    elif amt_s is not None and bal_s is None and re.fullmatch(r"[\d,]+\.\d{2}", w[6]):
+                        bal_s = w[6]
+                if not amt_s or not bal_s:
+                    continue
+
+                def join_col(cname: str) -> str:
+                    ws = sorted(col_map.get(cname, []), key=lambda x: (round(x[1] / 4.0), x[0]))
+                    return "".join(x[6] for x in ws).strip()
+
+                summary = join_col("摘要") or "未知"
+                channel = join_col("渠道")
+                counterparty = join_col("对方户名")
+                cp_acct = join_col("对方账号")
+                amt = to_decimal(amt_s)
+                bal = to_decimal(bal_s)
+
+                dt = datetime.strptime(f"{date_s} {time_s}", "%Y-%m-%d %H:%M:%S")
+                raw_acct_hint = f"工商银行储蓄卡({card_no[-4:]})" if card_no else "工商银行储蓄卡"
+                acct = normalize_account_name(raw_acct_hint, cfg)
+
+                seq_counter += 1
+                file_txs.append(
+                    BankTx(
+                        tx_id=f"ICBC-{dt.strftime('%Y%m%d%H%M%S')}-{seq_counter:05d}",
+                        bank_account=acct,
+                        dt=dt,
+                        has_time=(time_s != "00:00:00"),
+                        amount=amt,
+                        balance=bal,
+                        summary=summary,
+                        channel=channel,
+                        counterparty=counterparty,
+                        counterparty_acct=cp_acct,
+                        remark="",
+                        source_file=pf.name,
+                        seq=seq_counter,
+                    )
                 )
-            )
-            i = max(i + 1, j)
 
+        acct = file_txs[0].bank_account if file_txs else normalize_account_name(
+            f"工商银行储蓄卡({card_no[-4:]})" if card_no else "工商银行储蓄卡", cfg
+        )
         breaks = sum(
             1
             for a, b in zip(file_txs, file_txs[1:])
@@ -301,7 +305,7 @@ def parse_icbc_pdfs(folder: Path, cfg: AuditConfig) -> Tuple[List[BankTx], List[
         tot_in = sum((t.amount for t in file_txs if t.amount > ZERO), ZERO)
         tot_out = sum((-t.amount for t in file_txs if t.amount < ZERO), ZERO)
         notes = []
-        if expected_rows is not None and expected_rows != len(file_txs):
+        if expected_rows > 0 and expected_rows != len(file_txs):
             notes.append(f"笔数差异：页脚汇总 {expected_rows} vs 实际解析 {len(file_txs)}")
 
         audits.append(
@@ -309,7 +313,7 @@ def parse_icbc_pdfs(folder: Path, cfg: AuditConfig) -> Tuple[List[BankTx], List[
                 file_name=pf.name,
                 bank_account=acct,
                 period_str=period_str,
-                expected_rows=expected_rows,
+                expected_rows=expected_rows or None,
                 parsed_rows=len(file_txs),
                 balance_breaks=breaks,
                 opening_balance=open_bal,

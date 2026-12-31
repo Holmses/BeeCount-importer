@@ -203,10 +203,7 @@ def reconcile_all(
             if b.tx_id in matched_bank_to_tp or b.amount == ZERO:
                 continue
             b_full = f"{b.summary} {b.counterparty} {b.counterparty_acct} {b.remark}"
-            if b.summary in (
-                "工资", "奖金", "利息", "结息", "利息收入", "银证转账",
-                "报销款", "ATM取款", "卡存", "开户", "开换卡费", "个人结汇",
-            ):
+            if any(k in b.summary for k in ("工资", "奖金", "利息", "结息", "银证转账", "报销款", "ATM取款", "卡存", "开户", "开换卡费", "个人结汇")):
                 continue
             cp_last4 = b.counterparty_acct[-4:] if len(b.counterparty_acct) >= 4 else ""
             if (
@@ -299,6 +296,45 @@ def reconcile_all(
     try_match_pass(exact_amt_only=True, time_sec_limit=21600, day_limit_notime=2, allow_refund_wide=True, allow_withdraw_fee=True)
     try_match_pass(exact_amt_only=True, time_sec_limit=7200, day_limit_notime=1, allow_empty_pm_inv=True)
 
+    # 合并付款（购物车多单同秒合单）匹配：如淘宝/饿了么/12306 多笔同时间戳订单在银行卡合并为 1 笔扣款
+    merged_bank_ids: Set[str] = set()
+    merged_tp_to_bank: Dict[int, BankTx] = {}
+    for b in bank_txs:
+        if b.tx_id in matched_bank_to_tp or b.amount >= ZERO:
+            continue
+        acct = b.bank_account
+        hint = _bank_platform_hint(b)
+        abs_b = abs(b.amount)
+
+        # 按 (platform, 精确到秒的时间戳) 分组尚未匹配的同卡支出订单
+        groups: Dict[Tuple[str, datetime], List[int]] = defaultdict(list)
+        for tp_idx in tp_by_bank.get(acct, []):
+            if tp_idx in matched_tp_to_bank or tp_idx in merged_tp_to_bank:
+                continue
+            tp = tp_all[tp_idx]
+            if tp.direction != "支出" or tp.is_refund:
+                continue
+            if hint and tp.platform != hint:
+                continue
+            if b.has_time:
+                if abs((tp.dt - b.dt).total_seconds()) > 600:
+                    continue
+            else:
+                if abs((tp.dt.date() - b.dt.date()).days) > 1:
+                    continue
+            groups[(tp.platform, tp.dt)].append(tp_idx)
+
+        # 查找合单总额精确等于银行单笔扣款金额的组（至少 2 笔子单）
+        for (_plat, _gdt), idxs in groups.items():
+            if len(idxs) < 2:
+                continue
+            grp_sum = sum((tp_all[i].amount for i in idxs), ZERO)
+            if abs(grp_sum - abs_b) <= Decimal("0.01"):
+                merged_bank_ids.add(b.tx_id)
+                for i in idxs:
+                    merged_tp_to_bank[i] = b
+                break
+
     # =========================================================================
     # 阶段 2：构建统一总账分录
     # =========================================================================
@@ -312,15 +348,25 @@ def reconcile_all(
 
     for idx, tp in enumerate(tp_all):
         matched_b = matched_tp_to_bank.get(idx)
-        src_label = f"{tp.platform}+{matched_b.bank_account[:4]}" if matched_b else tp.platform
+        merged_b = merged_tp_to_bank.get(idx)
+        linked_b = matched_b or merged_b
+        src_label = f"{tp.platform}+{linked_b.bank_account[:4]}" if linked_b else tp.platform
+        # 合并付款每条子单保留自身金额（合计等于 merged_b.amount），单笔匹配则锁定银行实扣额
         effective_amt = abs(matched_b.amount) if matched_b else tp.amount
-        bank_acct_aff = matched_b.bank_account if matched_b else ""
-        bank_cf = matched_b.amount if matched_b else ZERO
+        bank_acct_aff = linked_b.bank_account if linked_b else ""
+        if matched_b:
+            bank_cf = matched_b.amount
+        elif merged_b:
+            bank_cf = -tp.amount
+        else:
+            bank_cf = ZERO
 
         extra_note_parts = []
         tags = []
         if tp.has_promo_discount:
             tags.append("组合支付")
+        if merged_b:
+            tags.append("合并付款")
         if matched_b and abs(matched_b.amount) != tp.amount:
             diff = tp.amount - abs(matched_b.amount)
             if tp.tx_type == "零钱提现" and diff > ZERO:
@@ -481,7 +527,7 @@ def reconcile_all(
                     remark=" ".join(extra_note_parts).strip(),
                     tags=list(dict.fromkeys(tags)),
                     order_id=tp.order_id,
-                    bank_tx_id=matched_b.tx_id if matched_b else "",
+                    bank_tx_id=linked_b.tx_id if linked_b else "",
                     tp_tx_id=tp.tx_id,
                     bank_account_affected=bank_acct_aff,
                     bank_cashflow=bank_cf,
@@ -552,7 +598,7 @@ def reconcile_all(
             )
 
     for b in bank_txs:
-        if b.tx_id in matched_bank_to_tp:
+        if b.tx_id in matched_bank_to_tp or b.tx_id in merged_bank_ids:
             windows[b.bank_account].matched_count += 1
             continue
         if b.amount == ZERO:
@@ -826,7 +872,7 @@ def reconcile_all(
 
     stats = {
         "bank_tx_total": len(bank_txs),
-        "bank_matched_to_tp": len(matched_bank_to_tp),
+        "bank_matched_to_tp": len(matched_bank_to_tp) + len(merged_bank_ids),
         "wechat_tx_total": len(wechat_txs),
         "alipay_tx_total": len(alipay_txs),
         "override_applied": override_applied,

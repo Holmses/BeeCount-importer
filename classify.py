@@ -95,7 +95,12 @@ def classify_bank_direct(
     full_text = f"{summary} {channel} {counterparty} {counterparty_acct} {remark}"
     tags: List[str] = []
 
-    # 1. 备用金 / 报销往来（单列往来核销，不计入日常收支）
+    # 1. 工资 / 奖金（优先于公司报销判断，防止同一公司发工资和发报销冲突）
+    if amount_positive and ("工资" in summary or "奖金" in summary or "工资" in remark):
+        sub = "奖金" if "奖金" in summary else "工资"
+        return "收入", "工资奖金", sub, "", "", tags
+
+    # 2. 备用金 / 报销往来（单列往来核销，不计入日常收支）
     if any(k in full_text for k in cfg.reserve_fund_keywords):
         tags.append("备用金往来")
         if amount_positive:
@@ -108,14 +113,14 @@ def classify_bank_direct(
             return "往来", "公司报销", "", ACCT_REIMBURSE, bank_account, tags
         return "往来", "公司报销", "", bank_account, ACCT_REIMBURSE, tags
 
-    # 2. 银证转账 -> 转账/投资理财
+    # 3. 银证转账 -> 转账/投资理财
     if any(k in full_text for k in cfg.securities_keywords):
         tags.append("银证转账")
         if amount_positive:
             return "转账", "投资理财", "证券转出", cfg.securities_account_name, bank_account, tags
         return "转账", "投资理财", "证券转入", bank_account, cfg.securities_account_name, tags
 
-    # 3. 外部信用卡 / 白条还款 -> 支出/信用卡/白条消费
+    # 4. 外部信用卡 / 白条还款 -> 支出/信用卡/白条消费
     cp_last4 = counterparty_acct[-4:] if len(counterparty_acct) >= 4 else ""
     if not amount_positive and (
         cp_last4 in cfg.external_credit_card_last4
@@ -124,11 +129,6 @@ def classify_bank_direct(
     ):
         tags.append("信用卡/白条还款")
         return "支出", "信用卡/白条消费", "", "", "", tags
-
-    # 4. 工资 / 奖金
-    if amount_positive and ("工资" in summary or "奖金" in summary or "工资" in remark):
-        sub = "奖金" if "奖金" in summary else "工资"
-        return "收入", "工资奖金", sub, "", "", tags
 
     # 5. 银行利息
     if amount_positive and ("利息" in summary or "结息" in summary):
