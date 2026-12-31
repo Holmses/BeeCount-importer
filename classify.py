@@ -235,6 +235,9 @@ def classify_third_party_neutral(
             return "转账", "花呗还款", "", account or ACCT_YUEBAO, ACCT_HUABEI, ["花呗还款"]
 
         if tx_type == "投资理财" or any(k in item for k in ("余额宝-", "蚂蚁财富", "华安黄金", "转账收款到余额宝")):
+            # 基金内部互转（如 A 基金[转换至]B 基金）不涉及余额宝进出，跳过避免重复计入
+            if "[转换至]" in item or "基金转换" in item:
+                return None
             if "转账收款到余额宝" in item or "余额宝-自动转入" in item:
                 src = ACCT_ALI_BAL if (not pay_method_raw or pay_method_raw == "账户余额") else account
                 return "转账", "投资理财", "余额宝转入", src, ACCT_YUEBAO, ["余额宝流转"]
@@ -244,7 +247,7 @@ def classify_third_party_neutral(
             if "余额宝-转出到银行卡" in item or "余额宝-提现" in item:
                 dst = account if account and account != ACCT_YUEBAO else "银行卡"
                 return "转账", "投资理财", "余额宝提现", ACCT_YUEBAO, dst, ["余额宝流转"]
-            if "卖出至余额宝" in item or "赎回至余额宝" in item or "卖出" in item or "赎回" in item:
+            if any(k in item for k in ("卖出至余额宝", "赎回至余额宝", "转出至余额宝", "卖出", "赎回")):
                 dst = account if account else ACCT_YUEBAO
                 return "转账", "投资理财", "基金赎回", ACCT_ANT_WEALTH, dst, ["基金流转"]
             if "买入" in item or "申购" in item or "转入" in item:
