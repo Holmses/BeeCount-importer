@@ -5,7 +5,7 @@ from __future__ import annotations
 import calendar
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Dict, List, Optional, Set, Tuple
@@ -81,12 +81,20 @@ class BankCoverageWindow:
 
 
 @dataclass
+class RefundLink:
+    orig: LedgerEntry
+    ref: LedgerEntry
+    xref: Optional[LedgerEntry] = None
+
+
+@dataclass
 class ReconcileResult:
     all_entries: List[LedgerEntry]
     clean_entries: List[LedgerEntry]
     bank_audits: List[BankFileAudit]
     bank_windows: Dict[str, BankCoverageWindow]
     stats: Dict[str, object]
+    refund_links: List[RefundLink] = field(default_factory=list)
 
 
 def _tp_signed_impact_on_bank(tp: ThirdPartyTx) -> Optional[Decimal]:
@@ -740,6 +748,7 @@ def reconcile_all(
     refund_stats["total_refund_amount"] = sum((r.amount for r in refund_entries), ZERO)
 
     cross_account_refund_transfers: List[LedgerEntry] = []
+    refund_links: List[RefundLink] = []
 
     def apply_refund_to_expense(orig: LedgerEntry, ref: LedgerEntry) -> None:
         orig.refunded_amount += ref.amount
@@ -760,26 +769,28 @@ def reconcile_all(
             refund_stats["partial_offset_refunds"] += 1
 
         # 若原付款账户与退款到账账户不同（如工行付款、退款退进微信零钱），补记一笔跨账户内部转账，确保两张账户余额同时 ¥0.00 精准闭环
+        xref_entry: Optional[LedgerEntry] = None
         if orig.account and ref.account and orig.account != ref.account:
-            cross_account_refund_transfers.append(
-                LedgerEntry(
-                    entry_id=next_id("XREF"),
-                    dt=ref.dt,
-                    entry_type="转账",
-                    category="内部转账",
-                    sub_category="跨账户退款划转",
-                    amount=ref.amount,
-                    raw_amount=ref.amount,
-                    from_account=orig.account,
-                    to_account=ref.account,
-                    source=ref.source,
-                    counterparty=ref.counterparty or orig.counterparty,
-                    item=f"跨账户退款划转（原{orig.account}付款，退至{ref.account}）",
-                    remark=f"对应原单 {orig.entry_id} 与退款 {ref.entry_id}",
-                    tags=["跨账户退款"],
-                    audit_status="ACTIVE",
-                )
+            xref_entry = LedgerEntry(
+                entry_id=next_id("XREF"),
+                dt=ref.dt,
+                entry_type="转账",
+                category="内部转账",
+                sub_category="跨账户退款划转",
+                amount=ref.amount,
+                raw_amount=ref.amount,
+                from_account=orig.account,
+                to_account=ref.account,
+                source=ref.source,
+                counterparty=ref.counterparty or orig.counterparty,
+                item=f"跨账户退款划转（原{orig.account}付款，退至{ref.account}）",
+                remark=f"对应原单 {orig.entry_id} 与退款 {ref.entry_id}",
+                tags=["跨账户退款"],
+                audit_status="ACTIVE",
             )
+            cross_account_refund_transfers.append(xref_entry)
+
+        refund_links.append(RefundLink(orig=orig, ref=ref, xref=xref_entry))
 
     # 4A. 支付宝精确原单号冲正
     for ref in refund_entries:
@@ -928,4 +939,147 @@ def reconcile_all(
         bank_audits=bank_audits,
         bank_windows=windows,
         stats=stats,
+        refund_links=refund_links,
     )
+
+
+def build_incremental_entries(
+    res: ReconcileResult,
+    since_dt: datetime,
+    until_dt: datetime,
+) -> Tuple[List[LedgerEntry], Dict[str, object]]:
+    """从全量对账结果中提取 [since_dt, until_dt] 增量分录（具备跨期退款与收益折叠的严格余额守恒保护）。
+
+    核心守恒定理（任意按时间无缝切分的多批增量导入之和，与全量一次性导入的每个账户余额误差恒为 ¥0.00）：
+      1. 同期内退款（原单与退款均在窗口内）：沿用全量冲抵结果（含跨账户 XREF 转账）。
+      2. 跨期退回（原单在窗口外、退款在窗口内）：原单已在前期导入（或将在后期导入），本期不能吞掉退款，
+         也不能重复扣减原账户（丢弃对应 XREF），而是将退款保留为 1 笔「退款冲抵（收入/退款）」入账至实际收款账户。
+      3. 跨期未退（原单在窗口内、退款在窗口外）：本期按窗口内已发生的退款重新计算原单净额，不提前扣除窗口外退款。
+      4. 余额宝月度收益折叠：若某月全部日收益均落在窗口内，沿用 INTM 月汇总；若为月中切分，仅汇总窗口内日收益。
+    """
+
+    def in_window(dt: datetime) -> bool:
+        return since_dt <= dt <= until_dt
+
+    # 1. 分析退款配对关系
+    links_by_orig: Dict[str, List[RefundLink]] = defaultdict(list)
+    skip_xref_ids: Set[str] = set()
+    cross_period_refunds: List[LedgerEntry] = []
+
+    for link in res.refund_links:
+        links_by_orig[link.orig.entry_id].append(link)
+        orig_in = in_window(link.orig.dt)
+        ref_in = in_window(link.ref.dt)
+        if ref_in and not orig_in:
+            # 跨期退款落入本期：丢弃跨账户 XREF，直接将退款作为本期退款收入入账至 ref.account
+            if link.xref is not None:
+                skip_xref_ids.add(link.xref.entry_id)
+            orig_day = link.orig.dt.strftime("%Y-%m-%d")
+            clean_rem = re.sub(r"\s*\[冲[抵减]原记录 [^\]]+\]", "", link.ref.remark).strip()
+            new_rem = f"{clean_rem} [跨期退款保留入账，原单 {orig_day} {link.orig.entry_id}]".strip()
+            cross_period_refunds.append(
+                replace(
+                    link.ref,
+                    entry_type="退款冲抵",
+                    category="退款冲抵",
+                    sub_category="跨期退款入账",
+                    amount=link.ref.amount,
+                    audit_status="ACTIVE",
+                    remark=new_rem,
+                    tags=list(dict.fromkeys(link.ref.tags + ["跨期退款"])),
+                )
+            )
+
+    # 2. 处理余额宝月度收益折叠（兼容整月与月中切分）
+    folded_daily_by_month: Dict[str, List[LedgerEntry]] = defaultdict(list)
+    for e in res.all_entries:
+        if e.audit_status == "FOLDED_INTEREST" and e.is_interest_daily:
+            folded_daily_by_month[e.month].append(e)
+
+    partial_interest_months: Set[str] = set()
+    partial_interest_entries: List[LedgerEntry] = []
+    for ym, items in sorted(folded_daily_by_month.items()):
+        in_items = [x for x in items if in_window(x.dt)]
+        y_i, m_i = map(int, ym.split("-"))
+        last_day = calendar.monthrange(y_i, m_i)[1]
+        intm_dt = datetime(y_i, m_i, last_day, 23, 59, 0)
+        if len(in_items) == len(items) and in_window(intm_dt):
+            continue
+        partial_interest_months.add(ym)
+        if in_items:
+            tot_int = sum((x.amount for x in in_items), ZERO)
+            if tot_int > ZERO:
+                max_dt = max(x.dt for x in in_items)
+                partial_interest_entries.append(
+                    LedgerEntry(
+                        entry_id=f"INTM-PART-{ym}",
+                        dt=max_dt,
+                        entry_type="收入",
+                        category="利息收益",
+                        sub_category="余额宝收益",
+                        amount=tot_int,
+                        raw_amount=tot_int,
+                        account=ACCT_YUEBAO,
+                        source="ALIPAY",
+                        counterparty="余额宝",
+                        item=f"余额宝区间收益汇总（{ym}，共{len(in_items)}笔）",
+                        remark="区间增量汇总每日收益",
+                        tags=["余额宝区间汇总"],
+                        audit_status="ACTIVE",
+                    )
+                )
+
+    # 3. 收集窗口内所有常规有效分录 + 跨期原单净额还原
+    inc_entries: List[LedgerEntry] = []
+    restored_orig_count = 0
+    restored_orig_amount = ZERO
+
+    for e in res.all_entries:
+        if e.entry_id in skip_xref_ids:
+            continue
+        # 跳过已被部分区间替换的整月 INTM
+        if e.entry_id.startswith("INTM-") and e.month in partial_interest_months:
+            continue
+
+        # 带有退款关联的原支出单（可能因窗口外退款而被标记为 OFFSET_FULL 或提前扣减）
+        if e.entry_id in links_by_orig and in_window(e.dt):
+            links = links_by_orig[e.entry_id]
+            out_of_window_ref = sum((l.ref.amount for l in links if not in_window(l.ref.dt)), ZERO)
+            if out_of_window_ref > ZERO:
+                in_window_ref = sum((l.ref.amount for l in links if in_window(l.ref.dt)), ZERO)
+                net_amt = (e.raw_amount - in_window_ref).quantize(Decimal("0.01"))
+                if net_amt > Decimal("0.01"):
+                    clean_rem = re.sub(r"\s*\[(?:已全额退款冲抵|原¥)[^\]]+\]", "", e.remark).strip()
+                    if in_window_ref > ZERO:
+                        clean_rem = f"{clean_rem} [原¥{e.raw_amount}，本期已退¥{in_window_ref}，净¥{net_amt}]".strip()
+                    inc_entries.append(
+                        replace(
+                            e,
+                            amount=net_amt,
+                            refunded_amount=in_window_ref,
+                            audit_status="ACTIVE",
+                            remark=clean_rem,
+                        )
+                    )
+                    restored_orig_count += 1
+                    restored_orig_amount += out_of_window_ref
+                continue
+
+        if e.audit_status == "ACTIVE" and e.amount > ZERO and in_window(e.dt):
+            inc_entries.append(e)
+
+    inc_entries.extend(cross_period_refunds)
+    inc_entries.extend(partial_interest_entries)
+    inc_entries.sort(key=lambda x: (x.dt, x.entry_id))
+
+    inc_stats: Dict[str, object] = {
+        "since": since_dt.strftime("%Y-%m-%d"),
+        "until": until_dt.strftime("%Y-%m-%d"),
+        "entry_count": len(inc_entries),
+        "cross_period_refund_count": len(cross_period_refunds),
+        "cross_period_refund_amount": sum((x.amount for x in cross_period_refunds), ZERO),
+        "skipped_xref_count": len(skip_xref_ids),
+        "restored_orig_count": restored_orig_count,
+        "restored_orig_amount": restored_orig_amount,
+    }
+    return inc_entries, inc_stats

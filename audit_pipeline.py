@@ -9,13 +9,14 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import re
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from config import ACCT_REIMBURSE, BEECOUNT_HEADERS, AuditConfig, load_config
 from parsers import (
@@ -26,7 +27,7 @@ from parsers import (
     parse_ningbo_pdfs,
     parse_wechat_xlsx,
 )
-from reconcile import LedgerEntry, ReconcileResult, reconcile_all
+from reconcile import LedgerEntry, ReconcileResult, build_incremental_entries, reconcile_all
 
 
 def fmt_money(val: Decimal) -> str:
@@ -432,7 +433,70 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="手工覆写 CSV 路径（默认 ./manual_overrides.csv）",
     )
+    parser.add_argument(
+        "--month",
+        type=str,
+        default=None,
+        help="按月增量导出（格式 YYYY-MM，如 2027-01）；全量对账后额外输出该月防跨期退款错账的增量 CSV",
+    )
+    parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="自定义增量导出起始日期（含，格式 YYYY-MM-DD，如 2027-01-01）",
+    )
+    parser.add_argument(
+        "--until",
+        type=str,
+        default=None,
+        help="自定义增量导出截止日期（含，格式 YYYY-MM-DD，默认取该区间最新流水日）",
+    )
     return parser.parse_args()
+
+
+def _resolve_incremental_window(
+    month_arg: Optional[str],
+    since_arg: Optional[str],
+    until_arg: Optional[str],
+    res: ReconcileResult,
+) -> Optional[Tuple[datetime, datetime, str]]:
+    """解析增量导出窗口，返回 (since_dt, until_dt, file_suffix)。"""
+    if month_arg and (since_arg or until_arg):
+        raise SystemExit("错误：--month 不能与 --since / --until 同时使用。")
+    if month_arg:
+        m = re.fullmatch(r"(\d{4})-(\d{2})", month_arg.strip())
+        if not m:
+            raise SystemExit(f"错误：--month 格式应为 YYYY-MM，收到: {month_arg!r}")
+        y_i, m_i = int(m.group(1)), int(m.group(2))
+        if not (1 <= m_i <= 12):
+            raise SystemExit(f"错误：无效月份: {month_arg!r}")
+        last_day = calendar.monthrange(y_i, m_i)[1]
+        return (
+            datetime(y_i, m_i, 1, 0, 0, 0),
+            datetime(y_i, m_i, last_day, 23, 59, 59),
+            month_arg.strip(),
+        )
+    if since_arg or until_arg:
+        if not since_arg:
+            raise SystemExit("错误：使用 --until 时必须同时指定 --since YYYY-MM-DD。")
+        try:
+            since_dt = datetime.strptime(since_arg.strip(), "%Y-%m-%d").replace(hour=0, minute=0, second=0)
+        except ValueError as exc:
+            raise SystemExit(f"错误：--since 格式应为 YYYY-MM-DD，收到: {since_arg!r}") from exc
+        if until_arg:
+            try:
+                until_dt = datetime.strptime(until_arg.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+            except ValueError as exc:
+                raise SystemExit(f"错误：--until 格式应为 YYYY-MM-DD，收到: {until_arg!r}") from exc
+            suffix = f"{since_arg.strip()}_to_{until_arg.strip()}"
+        else:
+            max_dt = max((e.dt for e in res.all_entries), default=since_dt)
+            until_dt = max_dt.replace(hour=23, minute=59, second=59)
+            suffix = f"since_{since_arg.strip()}"
+        if until_dt < since_dt:
+            raise SystemExit("错误：--until 不能早于 --since。")
+        return since_dt, until_dt, suffix
+    return None
 
 
 def main() -> None:
@@ -482,6 +546,16 @@ def main() -> None:
     for y, y_entries in sorted(by_year.items()):
         write_beecount_csv(cfg.output_dir / f"beecount_import_{y}.csv", y_entries)
 
+    inc_window = _resolve_incremental_window(args.month, args.since, args.until, res)
+    inc_path: Optional[Path] = None
+    inc_count = 0
+    inc_stats: Dict[str, object] = {}
+    if inc_window is not None:
+        since_dt, until_dt, suffix = inc_window
+        inc_entries, inc_stats = build_incremental_entries(res, since_dt, until_dt)
+        inc_path = cfg.output_dir / f"beecount_import_incremental_{suffix}.csv"
+        inc_count = write_beecount_csv(inc_path, inc_entries)
+
     report_path = cfg.output_dir / "audit_report.md"
     generate_audit_report(
         res=res,
@@ -502,6 +576,17 @@ def main() -> None:
             diff = w.ledger_raw_cashflow_sum - w.raw_net_change
             print(f"       {acct}: 覆盖 {w.min_date}~{w.max_date}, 期末余额 ¥{w.closing_balance:,.2f}, 闭环误差 ¥{diff:.2f}")
     print(f"   - BeeCount 导出总条数：{bc_total} 条 -> {cfg.output_dir / 'beecount_import_all.csv'}")
+    if inc_path is not None:
+        print(
+            f"   - BeeCount 增量导出（{inc_stats['since']} ~ {inc_stats['until']}）：{inc_count} 条 -> {inc_path}"
+        )
+        if inc_stats["cross_period_refund_count"] or inc_stats["restored_orig_count"]:
+            print(
+                f"       └ 跨期退款余额保护：保留跨期退款入账 {inc_stats['cross_period_refund_count']} 笔"
+                f"（¥{inc_stats['cross_period_refund_amount']:,.2f}），"
+                f"还原跨期未退原单 {inc_stats['restored_orig_count']} 笔"
+                f"（¥{inc_stats['restored_orig_amount']:,.2f}），跳过跨期 XREF {inc_stats['skipped_xref_count']} 笔"
+            )
     print(f"   - 完整审计报告：{report_path}")
 
 

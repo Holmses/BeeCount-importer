@@ -30,8 +30,9 @@
   - 储蓄卡还外部信用卡/京东白条可记为 `支出 - 信用卡消费`（兼顾省心与储蓄卡余额闭环）；
   - 公司备用金、报销款可独立划归 `往来核销`（BeeCount 中以中转户转账入账，不污染日常收支统计）。
 
-### 4. BeeCount（蜜蜂记账）原生兼容导出
-- 输出与蜜蜂记账完全兼容的 **12 列标准 CSV（`UTF-8-BOM` + `LF`）**，同时支持全量文件 `beecount_import_all.csv` 与按自然年拆分文件 `beecount_import_YYYY.csv`。
+### 4. BeeCount（蜜蜂记账）原生兼容导出与按月增量模式
+- 输出与蜜蜂记账完全兼容的 **12 列标准 CSV（`UTF-8-BOM` + `LF`）**，支持全量文件 `beecount_import_all.csv`、按年拆分文件 `beecount_import_YYYY.csv`，以及按月/按日期区间的**安全增量文件** `beecount_import_incremental_*.csv`。
+- **增量导出余额守恒保护**：全量重算后提取指定窗口（`--month YYYY-MM` 或 `--since / --until`），对「原单在前期、退款在本期」的跨期退款自动保留为本期退款入账并跳过跨期 XREF 转账，确保逐月增量追加导入与一次性全量导入的每个账户余额误差恒为 `¥0.00`。
 - 支持通过 `config.local.json` 与 `manual_overrides.csv` 维护私有商户规则与单笔人工修正，重跑脚本永久保留且默认被 `.gitignore` 忽略。
 
 ---
@@ -84,7 +85,14 @@ cp manual_overrides.example.csv manual_overrides.csv
 ### 2. 一键运行对账与转换
 
 ```bash
+# 全量对账并导出全部年份
 python3 audit_pipeline.py --data-dir /path/to/your/statements --output-dir /path/to/output
+
+# 按月增量导出（推荐日常月结使用：全量校验闭环后，仅导出该月增量 CSV 追加导入）
+python3 audit_pipeline.py --data-dir /path/to/your/statements --output-dir /path/to/output --month 2027-01
+
+# 或自定义起止日期增量导出
+python3 audit_pipeline.py --data-dir /path/to/your/statements --output-dir /path/to/output --since 2027-01-01 --until 2027-01-31
 ```
 
 运行完成后会在输出目录生成：
@@ -93,6 +101,7 @@ python3 audit_pipeline.py --data-dir /path/to/your/statements --output-dir /path
 |---|---|
 | `beecount_import_all.csv` | 可直接导入 **蜜蜂记账（BeeCount）** 的全量清洗 CSV |
 | `beecount_import_YYYY.csv` | 按自然年拆分的 BeeCount 导入 CSV |
+| `beecount_import_incremental_*.csv` | 传入 `--month` 或 `--since` 时生成的安全增量 CSV（含跨期退款余额保护，可直接追加导入现有账本） |
 | `audit_report.md` | 完整 Markdown 审计报告（数据覆盖、银行余额闭环、年度/月度收支、分类占比、投资流向、往来核销、大额核查） |
 | `ledger_clean.csv` | 清洗后的净有效明细总账（适合 Excel / 透视表二次分析） |
 | `ledger_raw_audit.csv` | 全量原始审计留痕（含已冲抵退款与已折叠余额宝收益） |
