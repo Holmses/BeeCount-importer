@@ -218,6 +218,7 @@ class AuditConfig:
     reimbursement_keywords: List[str] = field(
         default_factory=lambda: ["报销款", "报销"]
     )
+    reimbursable_expense_keywords: List[str] = field(default_factory=list)
     expense_category_rules: List[Tuple[str, str, List[str]]] = field(
         default_factory=lambda: list(DEFAULT_EXPENSE_CATEGORY_RULES)
     )
@@ -279,6 +280,8 @@ def load_config(
             cfg.reserve_fund_keywords = list(raw["reserve_fund_keywords"])
         if "reimbursement_keywords" in raw:
             cfg.reimbursement_keywords = list(raw["reimbursement_keywords"])
+        if "reimbursable_expense_keywords" in raw:
+            cfg.reimbursable_expense_keywords = list(raw["reimbursable_expense_keywords"])
 
         # 将用户自定义分类规则置顶，优先于通用默认规则生效
         custom_rules = []

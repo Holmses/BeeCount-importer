@@ -113,6 +113,10 @@ def classify_bank_direct(
             return "往来", "公司报销", "", ACCT_REIMBURSE, bank_account, tags
         return "往来", "公司报销", "", bank_account, ACCT_REIMBURSE, tags
 
+    if not amount_positive and any(k.lower() in full_text.lower() for k in cfg.reimbursable_expense_keywords):
+        tags.append("公司垫付")
+        return "往来", "公司垫付", "", bank_account, ACCT_REIMBURSE, tags
+
     # 3. 银证转账 -> 转账/投资理财
     if any(k in full_text for k in cfg.securities_keywords):
         tags.append("银证转账")

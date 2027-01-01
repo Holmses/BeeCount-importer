@@ -476,13 +476,16 @@ def reconcile_all(
             continue
 
         if tp.direction == "支出":
-            if any(k in desc_text for k in cfg.reserve_fund_keywords):
+            is_reserve_out = any(k in desc_text for k in cfg.reserve_fund_keywords)
+            is_reimb_out = any(k.lower() in desc_text.lower() for k in cfg.reimbursable_expense_keywords)
+            if is_reserve_out or is_reimb_out:
+                cat_out = "备用金往来" if is_reserve_out else "公司垫付"
                 entries.append(
                     LedgerEntry(
                         entry_id=next_id("RMB"),
                         dt=tp.dt,
                         entry_type="往来",
-                        category="备用金往来",
+                        category=cat_out,
                         sub_category="",
                         amount=effective_amt,
                         raw_amount=effective_amt,
@@ -492,9 +495,9 @@ def reconcile_all(
                         counterparty=tp.counterparty,
                         item=tp.item,
                         remark=" ".join(extra_note_parts).strip(),
-                        tags=list(dict.fromkeys(tags + ["备用金往来"])),
+                        tags=list(dict.fromkeys(tags + [cat_out])),
                         order_id=tp.order_id,
-                        bank_tx_id=matched_b.tx_id if matched_b else "",
+                        bank_tx_id=linked_b.tx_id if linked_b else "",
                         tp_tx_id=tp.tx_id,
                         bank_account_affected=bank_acct_aff,
                         bank_cashflow=bank_cf,
@@ -674,7 +677,7 @@ def reconcile_all(
         )
 
     # =========================================================================
-    # 阶段 3：手工覆写
+    # 阶段 3：手工覆写（自动处理 支出/收入 <-> 往来 的账户方向转换）
     # =========================================================================
     override_applied = 0
     for e in entries:
@@ -683,8 +686,21 @@ def reconcile_all(
         full_txt = f"{e.counterparty} {e.item} {e.remark}"
         ov = match_manual_override(overrides, e.entry_id, e.order_id, full_txt)
         if ov:
-            if ov.get("entry_type"):
-                e.entry_type = ov["entry_type"]
+            old_type = e.entry_type
+            new_type = ov.get("entry_type") or old_type
+            if new_type == "往来" and old_type in ("支出", "收入") and e.account:
+                if old_type == "支出":
+                    e.from_account = e.account
+                    e.to_account = ACCT_REIMBURSE
+                else:
+                    e.from_account = ACCT_REIMBURSE
+                    e.to_account = e.account
+                e.account = ""
+            elif new_type in ("支出", "收入", "退款冲抵") and old_type in ("往来", "转账"):
+                e.account = e.from_account if e.from_account != ACCT_REIMBURSE else e.to_account
+                e.from_account = ""
+                e.to_account = ""
+            e.entry_type = new_type
             if ov.get("category"):
                 e.category = ov["category"]
             if ov.get("sub_category"):
@@ -723,6 +739,8 @@ def reconcile_all(
     refund_stats["total_refund_rows"] = len(refund_entries)
     refund_stats["total_refund_amount"] = sum((r.amount for r in refund_entries), ZERO)
 
+    cross_account_refund_transfers: List[LedgerEntry] = []
+
     def apply_refund_to_expense(orig: LedgerEntry, ref: LedgerEntry) -> None:
         orig.refunded_amount += ref.amount
         if abs(orig.raw_amount - orig.refunded_amount) <= Decimal("0.01"):
@@ -740,6 +758,28 @@ def reconcile_all(
             orig.remark = f"{orig.remark} [原¥{orig.raw_amount}，已退¥{orig.refunded_amount}，净¥{orig.amount}]".strip()
             ref.remark = f"{ref.remark} [冲减原记录 {orig.entry_id}]".strip()
             refund_stats["partial_offset_refunds"] += 1
+
+        # 若原付款账户与退款到账账户不同（如工行付款、退款退进微信零钱），补记一笔跨账户内部转账，确保两张账户余额同时 ¥0.00 精准闭环
+        if orig.account and ref.account and orig.account != ref.account:
+            cross_account_refund_transfers.append(
+                LedgerEntry(
+                    entry_id=next_id("XREF"),
+                    dt=ref.dt,
+                    entry_type="转账",
+                    category="内部转账",
+                    sub_category="跨账户退款划转",
+                    amount=ref.amount,
+                    raw_amount=ref.amount,
+                    from_account=orig.account,
+                    to_account=ref.account,
+                    source=ref.source,
+                    counterparty=ref.counterparty or orig.counterparty,
+                    item=f"跨账户退款划转（原{orig.account}付款，退至{ref.account}）",
+                    remark=f"对应原单 {orig.entry_id} 与退款 {ref.entry_id}",
+                    tags=["跨账户退款"],
+                    audit_status="ACTIVE",
+                )
+            )
 
     # 4A. 支付宝精确原单号冲正
     for ref in refund_entries:
@@ -857,7 +897,7 @@ def reconcile_all(
             )
         )
 
-    all_entries = entries + folded_interest_entries
+    all_entries = entries + folded_interest_entries + cross_account_refund_transfers
     all_entries.sort(key=lambda x: (x.dt, x.entry_id))
     clean_entries = [e for e in all_entries if e.audit_status == "ACTIVE" and e.amount > ZERO]
 
